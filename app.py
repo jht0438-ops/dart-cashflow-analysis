@@ -1,5 +1,4 @@
 import re
-import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -19,6 +18,15 @@ st.set_page_config(
     page_icon="💵",
     layout="wide",
 )
+
+# 화면 최상단 오른쪽: DOL 분석 페이지 연결
+_top_left, _top_right = st.columns([5, 1.45])
+with _top_right:
+    st.link_button(
+        "＋ DOL 분석 바로가기",
+        "https://ajcpgnn67eadoxzodvj4e5.streamlit.app/",
+        use_container_width=True,
+    )
 
 st.title("💵 OpenDART 기반 영업현금흐름 해석 지원 시스템")
 
@@ -67,26 +75,22 @@ st.info(
 
 
 # =========================================================
-# 2. SQLite 데이터베이스 연결
+# 2. API 키 불러오기
 # =========================================================
 
-DB_PATH = Path(__file__).resolve().parent / "financial.db"
+try:
+    API_KEY = str(st.secrets["DART_API_KEY"]).strip()
 
-if not DB_PATH.exists():
+    if not API_KEY:
+        raise ValueError("API 키가 비어 있습니다.")
+
+except Exception:
     st.error(
-        "financial.db 파일을 찾을 수 없습니다. "
-        "먼저 DB_생성하기.bat를 실행해 데이터베이스를 만든 뒤 "
-        "app.py와 같은 폴더에 저장해주세요."
+        "OpenDART API 키가 설정되지 않았습니다. "
+        "Streamlit의 Settings → Secrets에 다음과 같이 입력해주세요.\n\n"
+        'DART_API_KEY = "발급받은 API 키"'
     )
     st.stop()
-
-
-@st.cache_resource
-def get_db_connection() -> sqlite3.Connection:
-    return sqlite3.connect(
-        DB_PATH,
-        check_same_thread=False,
-    )
 
 
 # =========================================================
@@ -176,24 +180,117 @@ def format_percentage_point(value: Optional[float]) -> str:
 
 
 # =========================================================
-# 4. 기업 고유번호 불러오기
+# 4. OpenDART 재시도 요청
+# =========================================================
+
+def request_with_retry(
+    url: str,
+    params: dict,
+    max_attempts: int = 4,
+) -> requests.Response:
+    """
+    OpenDART의 일시적인 지연·접속 오류·서버 오류를 재시도합니다.
+    인증 오류나 잘못된 요청처럼 재시도로 해결되지 않는 응답은 즉시 반환합니다.
+    """
+
+    last_error = None
+    retryable_status_codes = {429, 500, 502, 503, 504}
+
+    for attempt in range(1, max_attempts + 1):
+        try:
+            response = requests.get(
+                url,
+                params=params,
+                timeout=(10, 45),
+            )
+
+            if response.status_code in retryable_status_codes:
+                raise requests.exceptions.HTTPError(
+                    f"일시적인 HTTP 오류: {response.status_code}",
+                    response=response,
+                )
+
+            response.raise_for_status()
+            return response
+
+        except (
+            requests.exceptions.Timeout,
+            requests.exceptions.ConnectionError,
+            requests.exceptions.HTTPError,
+        ) as error:
+            last_error = error
+
+            is_retryable_http_error = (
+                isinstance(error, requests.exceptions.HTTPError)
+                and error.response is not None
+                and error.response.status_code in retryable_status_codes
+            )
+
+            if (
+                isinstance(
+                    error,
+                    (
+                        requests.exceptions.Timeout,
+                        requests.exceptions.ConnectionError,
+                    ),
+                )
+                or is_retryable_http_error
+            ):
+                if attempt < max_attempts:
+                    time.sleep(2 ** attempt)
+                    continue
+
+            raise
+
+    raise ConnectionError(
+        "OpenDART 서버 연결이 반복적으로 지연되었습니다. "
+        "잠시 후 다시 분석해주세요."
+    ) from last_error
+
+
+# =========================================================
+# 5. 기업 고유번호 CSV
 # =========================================================
 
 @st.cache_data(show_spinner=False)
 def load_corp_codes() -> pd.DataFrame:
-    dataframe = pd.read_sql_query(
-        """
-        SELECT DISTINCT corp_code, corp_name, stock_code
-        FROM financials
-        ORDER BY corp_name
-        """,
-        get_db_connection(),
+
+    csv_path = (
+        Path(__file__).resolve().parent
+        / "corp_code.csv"
     )
 
-    dataframe = dataframe.fillna("")
-    dataframe["corp_code"] = (
-        dataframe["corp_code"].astype(str).str.zfill(8)
+    if not csv_path.exists():
+        raise FileNotFoundError(
+            "corp_code.csv 파일을 찾을 수 없습니다. "
+            "app.py와 같은 폴더에 저장해주세요."
+        )
+
+    dataframe = pd.read_csv(
+        csv_path,
+        dtype=str,
+        encoding="utf-8-sig",
     )
+
+    required_columns = {
+        "corp_code",
+        "corp_name",
+        "stock_code",
+    }
+
+    if not required_columns.issubset(dataframe.columns):
+        raise ValueError(
+            "corp_code.csv의 열 구성이 올바르지 않습니다."
+        )
+
+    dataframe = dataframe.fillna("")
+
+    dataframe["corp_code"] = (
+        dataframe["corp_code"]
+        .astype(str)
+        .str.zfill(8)
+    )
+
     return dataframe
 
 
@@ -237,84 +334,126 @@ def find_company(
 
 
 # =========================================================
-# 5. SQLite 재무제표 조회
+# 6. OpenDART 재무제표 조회
 # =========================================================
 
-def _financial_row_to_dataframe(row: pd.Series) -> pd.DataFrame:
-    rows = []
-    mappings = [
-        ("revenue", "revenue_account", "IS"),
-        ("receivables", "receivables_account", "BS"),
-        ("inventory", "inventory_account", "BS"),
-        ("operating_cash_flow", "operating_cash_flow_account", "CF"),
-    ]
+@st.cache_data(
+    ttl=3600,
+    show_spinner=False,
+)
+def fetch_financial_statement_raw(
+    corp_code: str,
+    business_year: int,
+    fs_division: str,
+) -> pd.DataFrame:
 
-    for value_column, account_column, statement_division in mappings:
-        value = row.get(value_column)
-        account_name = row.get(account_column)
+    url = (
+        "https://opendart.fss.or.kr/api/"
+        "fnlttSinglAcntAll.json"
+    )
 
-        if pd.isna(value) or not account_name:
-            continue
+    params = {
+        "crtfc_key": API_KEY,
+        "corp_code": corp_code,
+        "bsns_year": str(business_year),
+        "reprt_code": "11011",
+        "fs_div": fs_division,
+    }
 
-        rows.append(
-            {
-                "account_nm": account_name,
-                "sj_div": statement_division,
-                "amount": float(value),
-            }
+    response = request_with_retry(
+        url=url,
+        params=params,
+    )
+
+    try:
+        data = response.json()
+    except ValueError as error:
+        raise ValueError(
+            "OpenDART 응답을 JSON 형식으로 해석하지 못했습니다."
+        ) from error
+
+    if data.get("status") != "000":
+        message = data.get(
+            "message",
+            "알 수 없는 OpenDART 오류",
+        )
+
+        raise ValueError(
+            f"{business_year}년 재무제표 조회 실패: {message}"
+        )
+
+    rows = data.get("list", [])
+
+    if not rows:
+        raise ValueError(
+            f"{business_year}년 재무제표 데이터가 없습니다."
         )
 
     return pd.DataFrame(rows)
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(
+    ttl=3600,
+    show_spinner=False,
+)
 def get_financial_statement_pair(
     corp_code: str,
     business_year: int,
     fs_division: str,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    한 번의 당기 사업연도 API 호출에서
+    thstrm_amount(당기)와 frmtrm_amount(전기)를 함께 사용합니다.
 
-    dataframe = pd.read_sql_query(
-        """
-        SELECT *
-        FROM financials
-        WHERE corp_code = ?
-          AND year IN (?, ?)
-          AND fs_div = ?
-        ORDER BY year
-        """,
-        get_db_connection(),
-        params=(
-            str(corp_code).zfill(8),
-            business_year - 1,
-            business_year,
-            fs_division,
-        ),
+    전기 금액이 공시 응답에 없을 때만 전년도 API를 한 번 추가 호출합니다.
+    """
+
+    dataframe = fetch_financial_statement_raw(
+        corp_code=corp_code,
+        business_year=business_year,
+        fs_division=fs_division,
     )
 
-    current = dataframe[dataframe["year"] == business_year]
-    previous = dataframe[dataframe["year"] == business_year - 1]
-
-    if current.empty:
-        division_name = (
-            "연결재무제표" if fs_division == "CFS" else "별도재무제표"
-        )
+    if "thstrm_amount" not in dataframe.columns:
         raise ValueError(
-            f"{business_year}년 {division_name} 데이터가 없습니다."
+            f"{business_year}년 재무제표에서 당기 금액을 찾지 못했습니다."
         )
 
-    if previous.empty:
-        division_name = (
-            "연결재무제표" if fs_division == "CFS" else "별도재무제표"
-        )
-        raise ValueError(
-            f"{business_year - 1}년 {division_name} 데이터가 없습니다."
+    current_df = dataframe.copy()
+    current_df["amount"] = current_df[
+        "thstrm_amount"
+    ].apply(to_number)
+
+    previous_df = dataframe.copy()
+
+    if "frmtrm_amount" in previous_df.columns:
+        previous_df["amount"] = previous_df[
+            "frmtrm_amount"
+        ].apply(to_number)
+    else:
+        previous_df["amount"] = None
+
+    # 대부분의 사업보고서는 당기 조회 결과에 전기 금액도 포함합니다.
+    # 전기 금액이 전혀 없을 때만 전년도 데이터를 별도로 조회합니다.
+    if previous_df["amount"].notna().sum() == 0:
+        fallback_df = fetch_financial_statement_raw(
+            corp_code=corp_code,
+            business_year=business_year - 1,
+            fs_division=fs_division,
         )
 
-    return (
-        _financial_row_to_dataframe(current.iloc[0]),
-        _financial_row_to_dataframe(previous.iloc[0]),
-    )
+        if "thstrm_amount" not in fallback_df.columns:
+            raise ValueError(
+                f"{business_year - 1}년 재무제표에서 "
+                "전기 금액을 찾지 못했습니다."
+            )
+
+        previous_df = fallback_df.copy()
+        previous_df["amount"] = previous_df[
+            "thstrm_amount"
+        ].apply(to_number)
+
+    return current_df, previous_df
 
 
 # =========================================================
@@ -353,36 +492,6 @@ ACCOUNT_CANDIDATES = {
         "Cash flows from operating activities",
     ],
 }
-
-
-RECEIVABLES_FALLBACK_CANDIDATES = [
-    "매출채권 및 기타유동채권",
-    "매출채권및기타유동채권",
-    "매출채권 및 기타채권",
-    "매출채권및기타채권",
-    "매출채권 및 기타수취채권",
-    "매출채권및기타수취채권",
-    "Trade and other current receivables",
-    "Trade and other receivables",
-]
-
-
-def is_composite_receivables_account(
-    account_name: Optional[str],
-) -> bool:
-    """선택된 계정이 순수 매출채권이 아닌 복합계정인지 확인합니다."""
-
-    if not account_name:
-        return False
-
-    normalized_name = normalize_text(account_name)
-
-    exact_candidates = {
-        normalize_text(candidate)
-        for candidate in ACCOUNT_CANDIDATES["receivables"]
-    }
-
-    return normalized_name not in exact_candidates
 
 
 # =========================================================
@@ -437,8 +546,7 @@ def find_account(
         ]
     ]
 
-    # 매출채권은 정확한 단일계정을 최우선으로 사용합니다.
-    # 단일계정이 없을 때만 복합계정을 보조 후보로 사용합니다.
+    # 매출채권은 복합계정을 제외하고 정확한 계정만 사용
     if account_type == "receivables":
 
         for candidate in candidates:
@@ -454,54 +562,6 @@ def find_account(
                     row["amount"],
                     row["account_nm"],
                 )
-
-        fallback_candidates = [
-            normalize_text(candidate)
-            for candidate in RECEIVABLES_FALLBACK_CANDIDATES
-        ]
-
-        for candidate in fallback_candidates:
-
-            matched_df = work_df[
-                work_df["normalized_account"] == candidate
-            ]
-
-            if not matched_df.empty:
-                row = matched_df.iloc[0]
-
-                return (
-                    row["amount"],
-                    row["account_nm"],
-                )
-
-        korean_composite_df = work_df[
-            work_df["normalized_account"].str.contains(
-                normalize_text("매출채권"),
-                regex=False,
-                na=False,
-            )
-            & work_df["normalized_account"].str.contains(
-                normalize_text("기타"),
-                regex=False,
-                na=False,
-            )
-        ]
-
-        if not korean_composite_df.empty:
-            korean_composite_df = korean_composite_df.assign(
-                account_name_length=(
-                    korean_composite_df[
-                        "normalized_account"
-                    ].str.len()
-                )
-            ).sort_values("account_name_length")
-
-            row = korean_composite_df.iloc[0]
-
-            return (
-                row["amount"],
-                row["account_nm"],
-            )
 
         return None, None
 
@@ -927,16 +987,6 @@ def analyze_company(
         matched_accounts[account_type] = {
             "current": current_account,
             "previous": previous_account,
-            "current_is_composite": (
-                is_composite_receivables_account(current_account)
-                if account_type == "receivables"
-                else False
-            ),
-            "previous_is_composite": (
-                is_composite_receivables_account(previous_account)
-                if account_type == "receivables"
-                else False
-            ),
         }
 
     revenue_growth = calculate_growth(
@@ -1047,8 +1097,8 @@ st.divider()
 st.subheader("1. 분석 조건 설정")
 
 st.caption(
-    "2023~2025년 사업보고서 데이터를 저장한 SQLite DB를 사용하므로 "
-    "분석 시 외부 API를 호출하지 않습니다."
+    "OpenDART API 키는 프로그램 서버에 설정되어 있어 "
+    "사용자가 별도로 입력할 필요가 없습니다."
 )
 
 main_company = st.text_input(
@@ -1067,8 +1117,8 @@ column1, column2 = st.columns(2)
 with column1:
     base_year = st.selectbox(
         "기준 사업연도",
-        [2025, 2024],
-        index=0,
+        [2025, 2024, 2023, 2022, 2021],
+        index=1,
     )
 
 with column2:
@@ -1129,10 +1179,10 @@ if analyze_button:
     progress_bar = st.progress(0)
     status_area = st.empty()
 
-    max_workers = min(2, len(company_names))
+    max_workers = min(3, len(company_names))
 
     status_area.write(
-        f"{len(company_names)}개 기업의 저장 데이터를 조회하고 있습니다."
+        f"{len(company_names)}개 기업의 재무제표를 동시에 조회하고 있습니다."
     )
 
     with ThreadPoolExecutor(
@@ -1177,7 +1227,7 @@ if analyze_button:
             )
 
             status_area.write(
-                f"{completed_count}/{len(company_names)}개 기업 분석 완료"
+                f"{completed_count}/{len(company_names)}개 기업 조회 완료"
             )
 
     # 병렬 작업의 완료 순서와 관계없이
@@ -1267,34 +1317,6 @@ if analyze_button:
         f"매출채권 증감률 "
         f"{format_percentage(main_result['receivables_growth'])}"
     )
-
-    receivables_accounts = main_result[
-        "matched_accounts"
-    ]["receivables"]
-
-    if (
-        receivables_accounts["current_is_composite"]
-        or receivables_accounts["previous_is_composite"]
-    ):
-        selected_account_names = [
-            account_name
-            for account_name in [
-                receivables_accounts["previous"],
-                receivables_accounts["current"],
-            ]
-            if account_name
-        ]
-
-        unique_account_names = list(
-            dict.fromkeys(selected_account_names)
-        )
-
-        st.warning(
-            "정확한 단일 '매출채권' 계정을 찾지 못해 "
-            f"복합계정({', '.join(unique_account_names)})을 사용했습니다. "
-            "이 계정에는 미수금 등 기타 채권이 포함될 수 있으므로 "
-            "매출채권 증감률과 현금효과는 참고용으로 해석해야 합니다."
-        )
 
     display_result(
         main_result["receivables_result"]
@@ -1453,25 +1475,6 @@ if analyze_button:
                     ]["importance"]["level"]
                 ),
 
-                "매출채권 계정 구분": (
-                    "복합계정(참고용)"
-                    if (
-                        result["matched_accounts"]["receivables"][
-                            "current_is_composite"
-                        ]
-                        or result["matched_accounts"]["receivables"][
-                            "previous_is_composite"
-                        ]
-                    )
-                    else (
-                        "단일계정"
-                        if result["matched_accounts"]["receivables"][
-                            "current"
-                        ] is not None
-                        else "확인 불가"
-                    )
-                ),
-
                 "매출채권 해석": (
                     result[
                         "receivables_result"
@@ -1618,7 +1621,7 @@ if analyze_button:
 
     st.write(
         f"재고자산은 매출액의 "
-        f"**{format_plain_percentage(main_result['inventory_to_revenue'])}**이며, "
+        f"{format_plain_percentage(main_result['inventory_to_revenue'])}이며, "
         f"재고 분석 중요도는 "
         f"**{inventory_importance['level']}**으로 분류됐습니다."
     )
@@ -1703,22 +1706,14 @@ if analyze_button:
             hide_index=True,
         )
 
-        receivables_account_info = main_result[
-            "matched_accounts"
-        ]["receivables"]
-
-        if receivables_account_info["current"] is None:
-            st.warning(
-                "해당 기업의 재무제표에서 '매출채권' 또는 "
-                "사용 가능한 매출채권 복합계정을 찾지 못했습니다."
-            )
-
-        elif (
-            receivables_account_info["current_is_composite"]
-            or receivables_account_info["previous_is_composite"]
+        if (
+            main_result[
+                "matched_accounts"
+            ]["receivables"]["current"]
+            is None
         ):
             st.warning(
-                "매출채권 분석에 단일 '매출채권'이 아닌 복합계정을 "
-                "사용했습니다. 복합계정에는 미수금 등 기타 채권이 "
-                "포함될 수 있으므로 결과는 참고용입니다."
+                "해당 기업의 재무제표에서 정확한 '매출채권' 계정을 "
+                "찾지 못했습니다. '매출채권 및 기타채권' 같은 복합계정은 "
+                "분석에서 제외하도록 설정되어 있습니다."
             )
