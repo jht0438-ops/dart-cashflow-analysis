@@ -1,3 +1,4 @@
+import json
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -7,6 +8,8 @@ from typing import Optional
 import pandas as pd
 import requests
 import streamlit as st
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 
 # =========================================================
@@ -171,88 +174,96 @@ def format_percentage_point(value: Optional[float]) -> str:
 
 
 # =========================================================
-# 4. OpenDART 재시도 요청
+# 4. OpenDART 안정화 요청 + 로컬 폴백 캐시
 # =========================================================
+
+CACHE_FILE = Path(__file__).resolve().parent / "financial_api_cache.json"
+
+
+def _cache_key(corp_code: str, business_year: int, fs_division: str) -> str:
+    return f"{corp_code}|{business_year}|{fs_division}"
+
+
+def _read_api_cache() -> dict:
+    if not CACHE_FILE.exists():
+        return {}
+    try:
+        return json.loads(CACHE_FILE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _write_api_cache(cache: dict) -> None:
+    try:
+        CACHE_FILE.write_text(
+            json.dumps(cache, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except OSError:
+        # Streamlit 실행 환경이 쓰기 제한 상태여도 분석은 계속합니다.
+        pass
+
+
+@st.cache_resource(show_spinner=False)
+def get_http_session() -> requests.Session:
+    """연결을 재사용해 TLS 연결 지연을 줄입니다."""
+    session = requests.Session()
+    retry = Retry(
+        total=1,
+        connect=1,
+        read=1,
+        status=1,
+        backoff_factor=0.35,
+        status_forcelist=(429, 500, 502, 503, 504),
+        allowed_methods=frozenset({"GET"}),
+        raise_on_status=False,
+    )
+    adapter = HTTPAdapter(
+        max_retries=retry,
+        pool_connections=10,
+        pool_maxsize=10,
+    )
+    session.mount("https://", adapter)
+    session.headers.update({
+        "User-Agent": "OpenDART-Cashflow-Analyzer/1.0",
+        "Accept": "application/json",
+        "Connection": "keep-alive",
+    })
+    return session
+
 
 def request_with_retry(
     url: str,
     params: dict,
-    max_attempts: int = 4,
+    max_attempts: int = 2,
 ) -> requests.Response:
     """
-    OpenDART의 일시적인 지연·접속 오류·서버 오류를 재시도합니다.
-    인증 오류나 잘못된 요청처럼 재시도로 해결되지 않는 응답은 즉시 반환합니다.
+    빠른 실패와 짧은 재시도를 적용합니다.
+    긴 대기 대신 1회 재시도 후 로컬 캐시로 전환할 수 있게 합니다.
     """
-
+    session = get_http_session()
     last_error = None
-    retryable_status_codes = {429, 500, 502, 503, 504}
 
     for attempt in range(1, max_attempts + 1):
         try:
-            response = requests.get(
+            response = session.get(
                 url,
                 params=params,
-                timeout=(30, 60),
+                timeout=(5, 18),
             )
-
-            if response.status_code in retryable_status_codes:
-                raise requests.exceptions.HTTPError(
-                    f"일시적인 HTTP 오류: {response.status_code}",
-                    response=response,
-                )
-
             response.raise_for_status()
             return response
-
         except (
             requests.exceptions.Timeout,
             requests.exceptions.ConnectionError,
             requests.exceptions.HTTPError,
         ) as error:
             last_error = error
-
-            is_retryable_http_error = (
-                isinstance(error, requests.exceptions.HTTPError)
-                and error.response is not None
-                and error.response.status_code in retryable_status_codes
-            )
-
-            if (
-                isinstance(
-                    error,
-                    (
-                        requests.exceptions.Timeout,
-                        requests.exceptions.ConnectionError,
-                    ),
-                )
-                or is_retryable_http_error
-            ):
-                if attempt < max_attempts:
-                    time.sleep(2 ** attempt)
-                    continue
-
-            # API 키가 포함된 원본 요청 URL이 화면에 노출되지 않도록
-            # 사용자에게는 정리된 오류만 전달합니다.
-            if isinstance(error, requests.exceptions.Timeout):
-                raise ConnectionError(
-                    "OpenDART 연결 시간이 초과되었습니다. "
-                    "잠시 후 다시 분석해주세요."
-                ) from error
-
-            if isinstance(error, requests.exceptions.ConnectionError):
-                raise ConnectionError(
-                    "OpenDART 서버에 연결하지 못했습니다. "
-                    "잠시 후 다시 분석해주세요."
-                ) from error
-
-            raise ConnectionError(
-                "OpenDART 서버에서 일시적인 오류가 발생했습니다. "
-                "잠시 후 다시 분석해주세요."
-            ) from error
+            if attempt < max_attempts:
+                time.sleep(0.6 * attempt)
 
     raise ConnectionError(
-        "OpenDART 서버 연결이 반복적으로 지연되었습니다. "
-        "잠시 후 다시 분석해주세요."
+        "OpenDART 실시간 연결이 지연되고 있습니다."
     ) from last_error
 
 
@@ -346,7 +357,7 @@ def find_company(
 # =========================================================
 
 @st.cache_data(
-    ttl=3600,
+    ttl=86400,
     show_spinner=False,
 )
 def fetch_financial_statement_raw(
@@ -368,40 +379,48 @@ def fetch_financial_statement_raw(
         "fs_div": fs_division,
     }
 
-    response = request_with_retry(
-        url=url,
-        params=params,
-    )
+    key = _cache_key(corp_code, business_year, fs_division)
+    cache = _read_api_cache()
 
     try:
+        response = request_with_retry(url=url, params=params)
         data = response.json()
-    except ValueError as error:
-        raise ValueError(
-            "OpenDART 응답을 JSON 형식으로 해석하지 못했습니다."
-        ) from error
 
-    if data.get("status") != "000":
-        message = data.get(
-            "message",
-            "알 수 없는 OpenDART 오류",
-        )
+        if data.get("status") != "000":
+            message = data.get("message", "알 수 없는 OpenDART 오류")
+            raise ValueError(
+                f"{business_year}년 재무제표 조회 실패: {message}"
+            )
 
-        raise ValueError(
-            f"{business_year}년 재무제표 조회 실패: {message}"
-        )
+        rows = data.get("list", [])
+        if not rows:
+            raise ValueError(
+                f"{business_year}년 재무제표 데이터가 없습니다."
+            )
 
-    rows = data.get("list", [])
+        cache[key] = {
+            "saved_at": int(time.time()),
+            "rows": rows,
+        }
+        _write_api_cache(cache)
+        return pd.DataFrame(rows)
 
-    if not rows:
-        raise ValueError(
-            f"{business_year}년 재무제표 데이터가 없습니다."
-        )
+    except (
+        requests.exceptions.RequestException,
+        ConnectionError,
+        ValueError,
+    ) as live_error:
+        cached_item = cache.get(key)
+        if cached_item and cached_item.get("rows"):
+            return pd.DataFrame(cached_item["rows"])
 
-    return pd.DataFrame(rows)
+        raise ConnectionError(
+            "OpenDART 실시간 연결이 지연되었고 저장된 데이터도 없습니다."
+        ) from live_error
 
 
 @st.cache_data(
-    ttl=3600,
+    ttl=86400,
     show_spinner=False,
 )
 def get_financial_statement_pair(
@@ -1198,6 +1217,11 @@ st.caption(
     "사용자가 별도로 입력할 필요가 없습니다."
 )
 
+st.caption(
+    "성공한 조회 결과는 24시간 캐시하고, 일시적인 연결 지연 시 "
+    "저장된 결과를 자동으로 사용합니다."
+)
+
 main_company = st.text_input(
     "분석기업",
     value="삼성전자",
@@ -1279,7 +1303,7 @@ if analyze_button:
     max_workers = min(2, len(company_names))
 
     status_area.write(
-        f"{len(company_names)}개 기업의 재무제표를 동시에 조회하고 있습니다."
+        f"{len(company_names)}개 기업의 재무제표를 빠르게 조회하고 있습니다."
     )
 
     with ThreadPoolExecutor(
@@ -1338,12 +1362,16 @@ if analyze_button:
     progress_bar.empty()
     status_area.empty()
 
-    for error_message in error_messages:
-        st.warning(error_message)
+    if error_messages and results:
+        st.info(
+            "일부 비교기업은 실시간 연결 지연으로 제외되었습니다. "
+            "완료된 기업 결과를 먼저 표시합니다."
+        )
 
     if not results:
-        st.error(
-            "분석 가능한 기업 데이터가 없습니다."
+        st.warning(
+            "현재 OpenDART 실시간 연결이 지연되고 있습니다. "
+            "잠시 뒤 분석 버튼을 한 번만 다시 눌러주세요."
         )
         st.stop()
 
