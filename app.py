@@ -1,4 +1,5 @@
 import re
+import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -23,7 +24,7 @@ st.set_page_config(
 _top_left, _top_right = st.columns([5, 1.45])
 with _top_right:
     st.link_button(
-        "＋ DOL 분석 바로가기",
+        "＋ 다른 분석 같이하기 - DOL 분석",
         "https://ajcpgnn67eadoxzodvj4e5.streamlit.app/",
         use_container_width=True,
     )
@@ -75,22 +76,25 @@ st.info(
 
 
 # =========================================================
-# 2. API 키 불러오기
+# 2. SQLite 데이터베이스 연결
 # =========================================================
 
-try:
-    API_KEY = str(st.secrets["DART_API_KEY"]).strip()
+DB_PATH = Path(__file__).resolve().parent / "financial.db"
 
-    if not API_KEY:
-        raise ValueError("API 키가 비어 있습니다.")
-
-except Exception:
+if not DB_PATH.exists():
     st.error(
-        "OpenDART API 키가 설정되지 않았습니다. "
-        "Streamlit의 Settings → Secrets에 다음과 같이 입력해주세요.\n\n"
-        'DART_API_KEY = "발급받은 API 키"'
+        "financial.db 파일을 찾을 수 없습니다. "
+        "app.py와 같은 폴더에 저장해주세요."
     )
     st.stop()
+
+
+@st.cache_resource
+def get_db_connection() -> sqlite3.Connection:
+    return sqlite3.connect(
+        DB_PATH,
+        check_same_thread=False,
+    )
 
 
 # =========================================================
@@ -249,48 +253,23 @@ def request_with_retry(
 
 
 # =========================================================
-# 5. 기업 고유번호 CSV
+# 4. 기업 고유번호 불러오기
 # =========================================================
 
 @st.cache_data(show_spinner=False)
 def load_corp_codes() -> pd.DataFrame:
-
-    csv_path = (
-        Path(__file__).resolve().parent
-        / "corp_code.csv"
+    dataframe = pd.read_sql_query(
+        """
+        SELECT DISTINCT corp_code, corp_name, stock_code
+        FROM financials
+        ORDER BY corp_name
+        """,
+        get_db_connection(),
     )
-
-    if not csv_path.exists():
-        raise FileNotFoundError(
-            "corp_code.csv 파일을 찾을 수 없습니다. "
-            "app.py와 같은 폴더에 저장해주세요."
-        )
-
-    dataframe = pd.read_csv(
-        csv_path,
-        dtype=str,
-        encoding="utf-8-sig",
-    )
-
-    required_columns = {
-        "corp_code",
-        "corp_name",
-        "stock_code",
-    }
-
-    if not required_columns.issubset(dataframe.columns):
-        raise ValueError(
-            "corp_code.csv의 열 구성이 올바르지 않습니다."
-        )
-
     dataframe = dataframe.fillna("")
-
     dataframe["corp_code"] = (
-        dataframe["corp_code"]
-        .astype(str)
-        .str.zfill(8)
+        dataframe["corp_code"].astype(str).str.zfill(8)
     )
-
     return dataframe
 
 
@@ -334,126 +313,83 @@ def find_company(
 
 
 # =========================================================
-# 6. OpenDART 재무제표 조회
+# 5. SQLite 재무제표 조회
 # =========================================================
 
-@st.cache_data(
-    ttl=3600,
-    show_spinner=False,
-)
-def fetch_financial_statement_raw(
-    corp_code: str,
-    business_year: int,
-    fs_division: str,
-) -> pd.DataFrame:
+def _financial_row_to_dataframe(row: pd.Series) -> pd.DataFrame:
+    rows = []
+    mappings = [
+        ("revenue", "revenue_account", "IS"),
+        ("receivables", "receivables_account", "BS"),
+        ("inventory", "inventory_account", "BS"),
+        ("operating_cash_flow", "operating_cash_flow_account", "CF"),
+    ]
 
-    url = (
-        "https://opendart.fss.or.kr/api/"
-        "fnlttSinglAcntAll.json"
-    )
+    for value_column, account_column, statement_division in mappings:
+        value = row.get(value_column)
+        account_name = row.get(account_column)
 
-    params = {
-        "crtfc_key": API_KEY,
-        "corp_code": corp_code,
-        "bsns_year": str(business_year),
-        "reprt_code": "11011",
-        "fs_div": fs_division,
-    }
+        if pd.isna(value) or not account_name:
+            continue
 
-    response = request_with_retry(
-        url=url,
-        params=params,
-    )
-
-    try:
-        data = response.json()
-    except ValueError as error:
-        raise ValueError(
-            "OpenDART 응답을 JSON 형식으로 해석하지 못했습니다."
-        ) from error
-
-    if data.get("status") != "000":
-        message = data.get(
-            "message",
-            "알 수 없는 OpenDART 오류",
-        )
-
-        raise ValueError(
-            f"{business_year}년 재무제표 조회 실패: {message}"
-        )
-
-    rows = data.get("list", [])
-
-    if not rows:
-        raise ValueError(
-            f"{business_year}년 재무제표 데이터가 없습니다."
+        rows.append(
+            {
+                "account_nm": account_name,
+                "sj_div": statement_division,
+                "amount": float(value),
+            }
         )
 
     return pd.DataFrame(rows)
 
 
-@st.cache_data(
-    ttl=3600,
-    show_spinner=False,
-)
+@st.cache_data(show_spinner=False)
 def get_financial_statement_pair(
     corp_code: str,
     business_year: int,
     fs_division: str,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """
-    한 번의 당기 사업연도 API 호출에서
-    thstrm_amount(당기)와 frmtrm_amount(전기)를 함께 사용합니다.
-
-    전기 금액이 공시 응답에 없을 때만 전년도 API를 한 번 추가 호출합니다.
-    """
-
-    dataframe = fetch_financial_statement_raw(
-        corp_code=corp_code,
-        business_year=business_year,
-        fs_division=fs_division,
+    dataframe = pd.read_sql_query(
+        """
+        SELECT *
+        FROM financials
+        WHERE corp_code = ?
+          AND year IN (?, ?)
+          AND fs_div = ?
+        ORDER BY year
+        """,
+        get_db_connection(),
+        params=(
+            str(corp_code).zfill(8),
+            business_year - 1,
+            business_year,
+            fs_division,
+        ),
     )
 
-    if "thstrm_amount" not in dataframe.columns:
+    current = dataframe[dataframe["year"] == business_year]
+    previous = dataframe[dataframe["year"] == business_year - 1]
+
+    if current.empty:
+        division_name = (
+            "연결재무제표" if fs_division == "CFS" else "별도재무제표"
+        )
         raise ValueError(
-            f"{business_year}년 재무제표에서 당기 금액을 찾지 못했습니다."
+            f"{business_year}년 {division_name} 데이터가 없습니다."
         )
 
-    current_df = dataframe.copy()
-    current_df["amount"] = current_df[
-        "thstrm_amount"
-    ].apply(to_number)
-
-    previous_df = dataframe.copy()
-
-    if "frmtrm_amount" in previous_df.columns:
-        previous_df["amount"] = previous_df[
-            "frmtrm_amount"
-        ].apply(to_number)
-    else:
-        previous_df["amount"] = None
-
-    # 대부분의 사업보고서는 당기 조회 결과에 전기 금액도 포함합니다.
-    # 전기 금액이 전혀 없을 때만 전년도 데이터를 별도로 조회합니다.
-    if previous_df["amount"].notna().sum() == 0:
-        fallback_df = fetch_financial_statement_raw(
-            corp_code=corp_code,
-            business_year=business_year - 1,
-            fs_division=fs_division,
+    if previous.empty:
+        division_name = (
+            "연결재무제표" if fs_division == "CFS" else "별도재무제표"
+        )
+        raise ValueError(
+            f"{business_year - 1}년 {division_name} 데이터가 없습니다."
         )
 
-        if "thstrm_amount" not in fallback_df.columns:
-            raise ValueError(
-                f"{business_year - 1}년 재무제표에서 "
-                "전기 금액을 찾지 못했습니다."
-            )
-
-        previous_df = fallback_df.copy()
-        previous_df["amount"] = previous_df[
-            "thstrm_amount"
-        ].apply(to_number)
-
-    return current_df, previous_df
+    return (
+        _financial_row_to_dataframe(current.iloc[0]),
+        _financial_row_to_dataframe(previous.iloc[0]),
+    )
 
 
 # =========================================================
